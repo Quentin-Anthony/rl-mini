@@ -1,0 +1,294 @@
+diff --git a/torchtitan/models/common/decoder.py b/torchtitan/models/common/decoder.py
+index 2547d10..fcdc597 100644
+--- a/torchtitan/models/common/decoder.py
++++ b/torchtitan/models/common/decoder.py
+@@ -28,7 +28,7 @@ from torchtitan.models.common.attention import (
+     SlidingWindowVarlenInnerAttention,
+ )
+ from torchtitan.models.common.aux_loss import AuxLoss
+-from torchtitan.models.common.decoder_sharding import decoder_input_sharding
++from torchtitan.models.common.decoder_sharding import CP, decoder_input_sharding, DP, TP
+ from torchtitan.models.common.embedding import VocabParallelEmbedding
+ from torchtitan.models.common.feed_forward import DenseFeedForward, FeedForward
+ from torchtitan.models.common.flops import (
+@@ -479,6 +479,12 @@ class Decoder(BaseModel):
+ 
+         input_shardings = decoder_input_sharding()
+         input_shardings.update(dict.fromkeys(loss_kwargs, input_shardings["labels"]))
++        for name, value in loss_kwargs.items():
++            if isinstance(value, torch.Tensor) and value.ndim == 2:
++                input_shardings[name] = SpmdType(
++                    {DP: spmd.V, CP: spmd.V, TP: spmd.I},
++                    partition_spec=spmd.PartitionSpec((DP, CP), None),
++                )
+         input_dict.update(loss_kwargs)
+         if parallelism_context.cp_enabled:
+             input_dict = self._cp_shard(
+diff --git a/torchtitan/rl/generator/dispatcher.py b/torchtitan/rl/generator/dispatcher.py
+index c8165da..c090454 100644
+--- a/torchtitan/rl/generator/dispatcher.py
++++ b/torchtitan/rl/generator/dispatcher.py
+@@ -281,6 +281,7 @@ class RequestDispatcher:
+                     request_id=finished.request_id,
+                     token_ids=finished.token_ids,
+                     token_logprobs=finished.token_logprobs,
++                    support=finished.support,
+                     finish_reason=finished.finish_reason,
+                     metrics=metrics,
+                 )
+diff --git a/torchtitan/rl/generator/types.py b/torchtitan/rl/generator/types.py
+index 4d263fe..74bae5c 100644
+--- a/torchtitan/rl/generator/types.py
++++ b/torchtitan/rl/generator/types.py
+@@ -25,6 +25,13 @@ class SamplingConfig:
+     """Nucleus sampling threshold. Must be 1.0: the trainer scores tokens over the full vocabulary,
+     so sampling from a truncated nucleus would bias the gradient."""
+ 
++    top_k: int = -1
++    """Top-k threshold; -1 keeps every token."""
++
++    return_support: bool = False
++    """Return each token's kept ids: the finite entries of vLLM's top-k processed logprobs.
++    Needs top_k > 0 and the engine's max_logprobs >= top_k."""
++
+     max_tokens: int = 100
+     """Maximum number of tokens to generate per completion."""
+ 
+@@ -41,10 +48,10 @@ class SamplingConfig:
+         # TODO(mask-replay): to allow top_p < 1, turn on vLLM's `return_sampling_mask` (needs a vLLM
+         # upgrade, the V2 model runner, top_k > 0 and processed logprobs), carry each token's kept
+         # ids next to generator_logprobs, and take the trainer's logsumexp of logits / T over them.
+-        if self.top_p < 1.0:
++        if (self.top_p < 1.0 or self.return_support) and self.top_k <= 0:
+             raise ValueError(
+-                f"top_p must be 1.0, got {self.top_p}: the trainer computes logprobs "
+-                "over the full vocabulary."
++                f"top_p={self.top_p} or return_support needs top_k > 0: the kept ids are padded "
++                "to top_k + 1 per token."
+             )
+ 
+ 
+@@ -102,3 +109,4 @@ class FinishedRequest:
+     token_logprobs: list[float]  # [generated_tokens], of each sampled token
+     finish_reason: str | None
+     metrics_inputs: RequestMetricsInputs
++    support: list[list[int]] | None = None  # [generated_tokens][kept], with return_support
+diff --git a/torchtitan/rl/generator/vllm/engine.py b/torchtitan/rl/generator/vllm/engine.py
+index 3fdbb54..3aecf5d 100644
+--- a/torchtitan/rl/generator/vllm/engine.py
++++ b/torchtitan/rl/generator/vllm/engine.py
+@@ -10,6 +10,7 @@ from __future__ import annotations
+ 
+ import json
+ import logging
++import math
+ import os
+ import tempfile
+ from collections.abc import Callable, Iterable
+@@ -774,6 +775,7 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
+     return SamplingParams(
+         temperature=sampling.temperature,
+         top_p=sampling.top_p,
++        top_k=sampling.top_k,
+         max_tokens=sampling.max_tokens,
+         n=1,  # always expects a single sample per request. Caller can call N times.
+         stop_token_ids=sampling.stop_token_ids,
+@@ -781,7 +783,7 @@ def _build_sampling_params(sampling: SamplingConfig) -> SamplingParams:
+         # stop_token_ids even with skip_tokenizer_init.
+         ignore_eos=True,
+         seed=sampling.seed,
+-        logprobs=0,  # return only the sampled token's logprob (for the GRPO ratio)
++        logprobs=sampling.top_k if sampling.return_support else 0,
+         # Token ids in, token ids and logprob floats out: stops are token ids and nothing reads
+         # text, so skip vLLM's per-token detokenization and per-token logprob dicts.
+         detokenize=False,
+@@ -807,10 +809,22 @@ def _finished_request(request_output: RequestOutput) -> FinishedRequest:
+     # flat_logprobs=True: vLLM returns logprobs as plain lists instead of one dict per token.
+     # logprobs=0 keeps only the sampled token, so `.logprobs` has exactly one float per generated token.
+     completion_output = request_output.outputs[0]
++    lp = completion_output.logprobs
++    support = None
++    token_logprobs = list(lp.logprobs)
++    if len(token_logprobs) != len(lp.start_indices):
++        # Per token: the sampled id first, then the top-k ids. Processed logprobs are -inf off the
++        # kept set, so the finite ids are the set the sampler drew from.
++        token_logprobs = [lp.logprobs[i] for i in lp.start_indices]
++        support = [
++            list(dict.fromkeys(t for t, v in zip(lp.token_ids[i:j], lp.logprobs[i:j]) if v > -math.inf))
++            for i, j in zip(lp.start_indices, lp.end_indices)
++        ]
+     return FinishedRequest(
++        support=support,
+         request_id=request_output.request_id,
+         token_ids=list(completion_output.token_ids),
+-        token_logprobs=list(completion_output.logprobs.logprobs),
++        token_logprobs=token_logprobs,
+         finish_reason=completion_output.finish_reason,
+         metrics_inputs=_extract_request_metrics_inputs(request_output),
+     )
+diff --git a/torchtitan/rl/rollout/rollouter.py b/torchtitan/rl/rollout/rollouter.py
+index 3aee1fd..417f5b8 100644
+--- a/torchtitan/rl/rollout/rollouter.py
++++ b/torchtitan/rl/rollout/rollouter.py
+@@ -56,6 +56,16 @@ logger = logging.getLogger(__name__)
+ _RUN_GROUP_DRAIN_TIMEOUT_S = 30.0
+ 
+ 
++def _support_array(support: list[list[int]] | None, width: int) -> np.ndarray | None:
++    """Pad each token's kept ids with -1 to ``width`` columns."""
++    if support is None:
++        return None
++    out = np.full((len(support), width), -1, dtype=np.int32)
++    for i, ids in enumerate(support):
++        out[i, : len(ids)] = ids
++    return out
++
++
+ class Rollouter(Configurable):
+     """Turns a problem (train/val datasets and a rollout worker config) into scored rollouts, the
+     RL training data.
+@@ -677,6 +687,7 @@ class MessageEnvRolloutWorker(BaseRolloutWorker):
+                         completion_logprobs=np.asarray(
+                             completion.token_logprobs, dtype=np.float32
+                         ),
++                        completion_support=_support_array(completion.support, sampling.top_k + 1),
+                         completion_message=next_env_step.completion_message,
+                         env_messages=next_env_step.env_messages,
+                         env_rewards=next_env_step.env_rewards,
+diff --git a/torchtitan/rl/rollout/types.py b/torchtitan/rl/rollout/types.py
+index a89fa5e..03c2989 100644
+--- a/torchtitan/rl/rollout/types.py
++++ b/torchtitan/rl/rollout/types.py
+@@ -144,6 +144,8 @@ class Completion:
+     ordered completions or map by id."""
+     token_ids: list[int]
+     token_logprobs: list[float]
++    support: list[list[int]] | None = None
++    """Each token's kept ids under top-k/top-p sampling, or None without truncation."""
+     finish_reason: str | None = None
+     """vLLM `CompletionOutput.finish_reason` ("stop" | "length" | "abort" | "error")"""
+ 
+@@ -322,6 +324,9 @@ class RolloutTurn:
+     completion_logprobs: np.ndarray  # [num_completion_tokens] float32
+     """This turn's completion token logprobs generated by the generator policy."""
+ 
++    completion_support: np.ndarray | None = None  # [num_completion_tokens, top_k + 1] int32, -1 padded
++    """Each completion token's kept ids under top-k/top-p sampling, or None without truncation."""
++
+     # Filtering
+     min_policy_version: int | None = None
+     """Oldest policy version this turn was sampled under; `None` if no generation happened."""
+diff --git a/torchtitan/rl/trainer/batcher.py b/torchtitan/rl/trainer/batcher.py
+index 860be03..b26c89a 100644
+--- a/torchtitan/rl/trainer/batcher.py
++++ b/torchtitan/rl/trainer/batcher.py
+@@ -73,6 +73,8 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
+     vision_processor: VisionProcessor.Config | None = None
+     """How `preprocess_images` turns ``model_kwargs["image_files"]`` into
+     ``pixel_values``. None without images."""
++    sampling_support: torch.Tensor | None = None  # [T, top_k + 1]
++    """Each target token's kept ids under top-k/top-p sampling, -1 padded; None without."""
+ 
+     def preprocess_images(self) -> "TrainingMicrobatch":
+         """This microbatch with its image files turned into pixel values, as the generator's
+@@ -125,6 +127,11 @@ class TrainingMicrobatch(TokenizedTrainingMicrobatch):
+                 "temperature": self.temperature,
+                 "loss_mask": self.loss_mask,
+                 "advantages": self.advantages,
++                **(
++                    {"sampling_support": self.sampling_support}
++                    if self.sampling_support is not None
++                    else {}
++                ),
+             },
+         }
+ 
+@@ -923,6 +930,7 @@ class Batcher(Configurable):
+             key: [] for key in (*keys, "positions", "padding_mask")
+         }
+         sample_lens: list[int] = []
++        supports: list[np.ndarray] = []
+ 
+         def pad(key: str, num_tokens: int) -> np.ndarray:
+             return np.full(num_tokens, pad_values[key], dtype=_DTYPES[key])
+@@ -944,6 +952,11 @@ class Batcher(Configurable):
+                 padding_mask=None,
+             )
+             sample_lens.append(sample_len)
++            if training_sample.support is not None:
++                support = training_sample.support[1:]
++                rows = np.full((sample_len, support.shape[1]), -1, dtype=np.int32)
++                rows[: len(support)] = support
++                supports.append(rows)
+ 
+         num_tokens_per_rank = self._num_tokens_per_microbatch
+         pad_len = num_tokens_per_rank - sum(sample_lens)
+@@ -963,6 +976,17 @@ class Batcher(Configurable):
+             )
+             for key in keys
+         }
++        sampling_support = None
++        if supports:
++            if len(supports) != len(training_samples):
++                raise ValueError("every sample in a microbatch needs a support, or none")
++            width = max(s.shape[1] for s in supports)
++            full = np.full((num_tokens_per_rank, width), -1, dtype=np.int32)
++            offset = 0
++            for s in supports:
++                full[offset : offset + len(s), : s.shape[1]] = s
++                offset += len(s)
++            sampling_support = torch.from_numpy(full)
+         generator_logprobs = packed["generator_logprobs"]
+         loss_mask = packed["loss_mask"]
+         target_mask = loss_mask & torch.isfinite(generator_logprobs)
+@@ -1003,6 +1027,7 @@ class Batcher(Configurable):
+             routing_token_counts=routing_token_counts,
+             model_kwargs=model_kwargs,
+             vision_processor=vision_processor,
++            sampling_support=sampling_support,
+         )
+ 
+     def _pack_image_inputs(
+diff --git a/torchtitan/rl/trainer/training_sample_builder.py b/torchtitan/rl/trainer/training_sample_builder.py
+index 95871e3..7e58b93 100644
+--- a/torchtitan/rl/trainer/training_sample_builder.py
++++ b/torchtitan/rl/trainer/training_sample_builder.py
+@@ -64,6 +64,9 @@ class TrainingSample:
+     """[L] generator logprobs; 0.0 where loss_mask is False."""
+     advantage: np.ndarray  # float32
+     """[L] advantage on assistant tokens, 0.0 elsewhere."""
++    support: np.ndarray | None = None  # int32
++    """[L, top_k + 1] each assistant token's kept ids, -1 padded and -1 elsewhere; None without
++    truncated sampling."""
+     images: tuple[PromptImage, ...] = ()
+     """Every image in `token_ids`: the last turn's prompt images (images only appear in
+     prompts, and that prompt is a prefix of `token_ids`)."""
+@@ -156,6 +159,7 @@ class _SampleInProgress:
+     loss_mask: list[np.ndarray] = field(default_factory=list)
+     logprobs: list[np.ndarray] = field(default_factory=list)
+     advantage: list[np.ndarray] = field(default_factory=list)
++    support: list[np.ndarray] = field(default_factory=list)
+     images: tuple[PromptImage, ...] = ()
+     image_placeholders: tuple[PlaceholderRange, ...] = ()
+ 
+@@ -168,6 +172,7 @@ class _SampleInProgress:
+             loss_mask=np.concatenate(self.loss_mask),
+             logprobs=np.concatenate(self.logprobs, dtype=np.float32),
+             advantage=np.concatenate(self.advantage),
++            support=np.concatenate(self.support) if self.support else None,
+             images=self.images,
+             image_placeholders=self.image_placeholders,
+         )
+@@ -473,6 +478,12 @@ class TrainingSampleBuilder(Configurable):
+                 np.zeros(num_delta, dtype=np.float32),
+                 np.full(num_completion, rollout_advantage, dtype=np.float32),
+             ]
++            support = rollout_turn.completion_support
++            if support is not None:
++                sample_in_progress.support += [
++                    np.full((num_delta, support.shape[1]), -1, dtype=np.int32),
++                    support,
++                ]
+             sample_in_progress.images = images
+             sample_in_progress.image_placeholders = image_placeholders
+             sample_in_progress.min_policy_version = min(

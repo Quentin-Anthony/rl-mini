@@ -1,14 +1,17 @@
 # rl-mini
 
-GRPO on one GPU: Qwen3.5-0.8B on MATH, with a vLLM sampler and a PyTorch trainer in one process.
+Single-GPU RL testbed on TorchTitan RL: vLLM rollouts, TorchTitan trainer, one process.
 
 ```
 ./setup.sh
-. .venv/bin/activate
-python probe.py
-python grpo.py --steps 3 --prompts-per-step 4 --eval-every 0 --run-name smoke
-python grpo.py --run-name base
-python grpo.py --sc --run-name sc
-python grpo.py --lag 1 --run-name lag1
-python grpo.py --no-mask-replay --run-name no-mask
+export PYTHONPATH=$PWD/torchtitan:$PWD
+.venv/bin/python -m rlmini.run --task math --model qwen3-0.6b
 ```
+
+Tasks: `sort`, `math`, `gym`, `code`, `verilog`. Multi-turn Python tool use: `--task-kwargs '{"tool": true}'` with `math` or `gym`. Verilog partial credit: `--task-kwargs '{"partial": true}'`.
+
+Models: `qwen3-0.6b`, `qwen3-1.7b`, `qwen3.5-0.8b`, `qwen3.5-2b`. On a 12 GB GPU, Qwen3.5 needs `--gpu-mem 0.25 --mb-tokens 1024`.
+
+Off-policy knobs: `--top-k 64 --top-p 0.95` (mask replay, `--no-mask-replay` to compare), `--loss mis|tis|none|dapo`, `--lag 1`, `--batch-invariant`.
+
+Metrics go to `outputs/<run>/metrics.jsonl`.

@@ -1,8 +1,6 @@
 .venv/
 __pycache__/
 .pytest_cache/
-runs/
-*.log
-*.jsonl
-*.b64
-nohup.out
+torchtitan/
+assets/
+outputs/
